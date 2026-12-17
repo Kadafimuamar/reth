@@ -2,16 +2,17 @@ use crate::{
     database_state_frontiers, multiproof_calculator::OverlayMultiProofCalculator, ExecutionOverlay,
     OverlayBuilder, StateTrieOverlay,
 };
-use alloy_primitives::{map::B256Map, Address, BlockHash, BlockNumber, B256, U256};
+use alloy_primitives::{
+    map::{B256Map, DefaultHashBuilder},
+    Address, BlockHash, BlockNumber, B256, U256,
+};
 use metrics::{Counter, Histogram};
+use reth_concurrency::sync::dashmap::{self, DashMap};
 use reth_db_api::{cursor::DbDupCursorRO, tables, transaction::DbTx, DatabaseError};
 use reth_errors::{ProviderError, ProviderResult};
 use reth_ethereum_primitives::EthPrimitives;
 use reth_metrics::Metrics;
-use reth_primitives_traits::{
-    dashmap::{self, DashMap},
-    Account, NodePrimitives,
-};
+use reth_primitives_traits::{Account, NodePrimitives};
 use reth_prune_types::PruneSegment;
 use reth_storage_api::{
     AccountReader, BlockHashReader, BlockNumReader, BytecodeReader, ChangeSetReader, DBProvider,
@@ -476,6 +477,22 @@ where
         let _ = self.execution_overlay.set(overlay);
         let overlay = self.execution_overlay.get().expect("execution overlay was just initialized");
         Ok((&overlay.overlay, overlay.historical_fallback.as_ref()))
+    }
+
+    /// Pins cached trie reverts for the first read, or returns `false` if they aren't cached and
+    /// that read would rewind the trie, which takes up to seconds for an old parent.
+    pub fn pin_cached_trie_reverts(&mut self) -> ProviderResult<bool>
+    where
+        Provider::Target: StageCheckpointReader
+            + PruneCheckpointReader
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + DBProvider
+            + BlockNumReader
+            + StorageSettingsCache,
+    {
+        let Some(overlay_builder) = &mut self.overlay_builder else { return Ok(true) };
+        overlay_builder.pin_cached_trie_reverts(&*self.provider.as_ref().get_ref().0)
     }
 }
 
@@ -1127,7 +1144,8 @@ pub(crate) struct OverlayStateProviderFactoryMetrics {
     state_trie_overlay_cache_misses: Counter,
 }
 
-type StateTrieOverlayCache = Arc<DashMap<(BlockHash, BlockHash, bool), StateTrieOverlay>>;
+type StateTrieOverlayCache =
+    Arc<DashMap<(BlockHash, BlockHash, bool), StateTrieOverlay, DefaultHashBuilder>>;
 
 #[derive(Clone, Debug)]
 struct CachedExecutionOverlay {

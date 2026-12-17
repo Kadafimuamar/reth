@@ -1,12 +1,17 @@
 //! A simple diskstore for blobs
 
-use crate::blobstore::{
-    cells::{merge_cells, missing_hashes},
-    without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
-    BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
+use crate::{
+    blobstore::{
+        cells::{merge_cells, missing_hashes},
+        without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
+        BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
+    },
+    traits::EthPoolTransaction,
 };
 use alloy_eips::{
-    eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, Bytes48},
+    eip4844::{
+        env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, Bytes48,
+    },
     eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell},
     eip7840::BlobParams,
     merge::EPOCH_SLOTS,
@@ -18,6 +23,7 @@ use alloy_primitives::{
 use alloy_rlp::{Decodable, Encodable, Header};
 use reth_concurrency::sync::parking_lot::{Mutex, RwLock};
 use reth_lru::LruMap;
+use reth_primitives_traits::Recovered;
 use smallvec::SmallVec;
 use std::{
     fmt, fs,
@@ -27,6 +33,9 @@ use std::{
     sync::Arc,
 };
 use tracing::{debug, trace};
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// How many [`BlobTransactionSidecarVariant`] to cache in memory.
 pub const DEFAULT_MAX_CACHED_BLOBS: u32 = 100;
@@ -157,12 +166,16 @@ impl DiskFileBlobStore {
         }
 
         let mut missing = missing_hashes(versioned_hashes, &result);
-        let cell_txs = self.inner.cell_txs_matching(&missing, true);
-        for (tx, stored) in self.inner.read_many_decoded(cell_txs) {
-            // Sidecars sharing a blob are rebuilt only while it is missing.
-            if let StoredSidecar::Cells(cells) = stored &&
-                cells.versioned_hashes().any(|hash| missing.contains(&hash)) &&
-                let Some(blob_sidecar) = self.inner.rebuilt.get_or_rebuild(tx, &cells) &&
+        for tx in self.inner.cell_txs_matching(&missing, true) {
+            if missing.is_empty() {
+                break
+            }
+            // Sidecars sharing a blob are read and rebuilt only while it is missing. One promoted
+            // to its full sidecar since the listing has left the index and is read as stored.
+            if self.inner.cell_sidecars.read().get(&tx).is_none_or(|cells| {
+                cells.versioned_hashes.iter().any(|hash| missing.contains(hash))
+            }) && let Some((_, stored)) = self.inner.read_many_decoded(vec![tx]).pop() &&
+                let Some(blob_sidecar) = self.inner.full_sidecar(tx, stored) &&
                 let Some(blob_sidecar) = blob_sidecar.as_eip7594()
             {
                 for (hash_idx, match_result) in
@@ -587,6 +600,14 @@ impl BlobStore for DiskFileBlobStore {
     fn blobs_len(&self) -> usize {
         self.inner.size_tracker.blobs_len()
     }
+
+    fn set_kzg_settings(&self, settings: EnvKzgSettings) {
+        self.inner.rebuilt.set_kzg_settings(settings)
+    }
+
+    fn kzg_settings(&self) -> EnvKzgSettings {
+        self.inner.rebuilt.kzg_settings()
+    }
 }
 
 struct DiskFileBlobStoreInner {
@@ -608,6 +629,9 @@ struct DiskFileBlobStoreInner {
     rebuilt: RebuiltSidecars,
     // Cells computed from full sidecars.
     computed: ComputedCells,
+    // Files read by `read_many_raw`, so tests can check which reads a lookup skips.
+    #[cfg(test)]
+    files_read: AtomicUsize,
 }
 
 impl DiskFileBlobStoreInner {
@@ -626,6 +650,8 @@ impl DiskFileBlobStoreInner {
             cell_sidecars: Default::default(),
             rebuilt: Default::default(),
             computed: Default::default(),
+            #[cfg(test)]
+            files_read: Default::default(),
         }
     }
 
@@ -963,6 +989,8 @@ impl DiskFileBlobStoreInner {
             let path = self.blob_disk_file(tx);
             match fs::read(&path) {
                 Ok(data) => {
+                    #[cfg(test)]
+                    self.files_read.fetch_add(1, Ordering::Relaxed);
                     res.push((tx, data));
                 }
                 Err(err) => {
@@ -1164,16 +1192,54 @@ struct CellSidecarFile {
 }
 
 // A sidecar decoded from its blob file.
-pub(super) enum StoredSidecar {
+pub(crate) enum StoredSidecar {
     Full(BlobTransactionSidecarVariant),
     Cells(BlobTransactionCellSidecar),
 }
 
 impl StoredSidecar {
-    fn decode(data: &[u8]) -> alloy_rlp::Result<Self> {
+    pub(crate) fn decode(data: &[u8]) -> alloy_rlp::Result<Self> {
         match data.split_first() {
             Some((&CELL_SIDECAR_TAG, mut cells)) => decode_cells(&mut cells).map(Self::Cells),
             _ => BlobTransactionSidecarVariant::rlp_decode_fields(&mut &data[..]).map(Self::Full),
+        }
+    }
+
+    // Encodes the sidecar as its blob file, the inverse of `decode`.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        match self {
+            Self::Full(sidecar) => {
+                let mut buf = Vec::with_capacity(sidecar.rlp_encoded_fields_length());
+                sidecar.rlp_encode_fields(&mut buf);
+                buf
+            }
+            Self::Cells(cells) => encode_cells(cells),
+        }
+    }
+
+    // Returns the sidecar the blob store holds for `hash`, or its sampled cells.
+    pub(crate) fn load(
+        blob_store: &dyn BlobStore,
+        hash: TxHash,
+    ) -> Result<Option<Self>, BlobStoreError> {
+        if let Some(sidecar) = blob_store.get(hash)? {
+            return Ok(Some(Self::Full(Arc::unwrap_or_clone(sidecar))))
+        }
+        Ok(blob_store.get_cell_sidecar(hash)?.map(Self::Cells))
+    }
+
+    // Reattaches the sidecar to its blob transaction, keeping a sample's cells and mask.
+    pub(crate) fn into_pool_transaction<T: EthPoolTransaction>(
+        self,
+        tx: Recovered<T::Consensus>,
+    ) -> Option<T> {
+        match self {
+            Self::Full(sidecar) => T::try_from_eip4844(tx, sidecar),
+            Self::Cells(cells) => {
+                let sample = PooledBlobSidecar::from_cells(cells);
+                let mut tx = T::try_from_eip4844(tx, sample.sidecar().clone())?;
+                tx.set_blob_sidecar(sample).then_some(tx)
+            }
         }
     }
 }
@@ -1236,7 +1302,6 @@ mod tests {
     use crate::blobstore::cells::tests::{fixture, subset};
     use alloy_primitives::{b256, hex, keccak256};
     use reth_concurrency::sync::time::Instant;
-    use std::sync::atomic::Ordering;
 
     fn tmp_store() -> (DiskFileBlobStore, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1933,6 +1998,22 @@ mod tests {
 
         assert!(store.get_by_versioned_hashes_v3(&[hash]).unwrap()[0].is_some());
         assert_eq!(store.inner.rebuilt.cache.lock().sidecars.len(), 1);
+    }
+
+    #[reth_concurrency::test]
+    fn disk_get_blobs_v3_reads_one_copy_of_a_shared_blob() {
+        let (store, _dir) = tmp_store();
+        let (_, all) = fixture();
+        // A hash no copy holds keeps the lookup going past the first copy.
+        let hashes = all.versioned_hashes().chain([B256::random()]).collect::<Vec<_>>();
+        for _ in 0..3 {
+            store.insert_cells(B256::random(), all.clone()).unwrap();
+        }
+
+        let found = store.get_by_versioned_hashes_v3(&hashes).unwrap();
+        assert_eq!(found.iter().map(Option::is_some).collect::<Vec<_>>(), [true, true, false]);
+        // The first copy read covers both blobs, so the others stay unread.
+        assert_eq!(store.inner.files_read.load(Ordering::Relaxed), 1);
     }
 
     #[test]
